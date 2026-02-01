@@ -1,28 +1,34 @@
-﻿// See https://aka.ms/new-console-template for more information
-
-using Mq.Core;
+﻿using System.Text;
 using Mq.Storage;
-using System.Text;
 
 var path = Path.Combine(AppContext.BaseDirectory, "data", "test.log");
 
-await using ( var writer = new LogWriter(path))
+await using (var writer = new LogWriter(path))
 {
-    for(int i = 1; i <= 3; i++)
+    for (int i = 1; i <= 5; i++)
     {
-        var payload = Encoding.UTF8.GetBytes($"hello-{i} @ {DateTimeOffset.UtcNow:O}");
-        var record = new Record(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), payload);
-        await writer.AppendAsync(record);
+        var payload = Encoding.UTF8.GetBytes($"msg-{i} @ {DateTimeOffset.UtcNow:O}");
+        var off = await writer.AppendAsync(payload, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        Console.WriteLine($"Wrote offset={off}");
     }
     await writer.FlushAsync();
+}
 
-    Console.WriteLine("Reading back: ");
+Console.WriteLine();
+Console.WriteLine("Read from offset 0:");
 
-    await using ( var reader = new LogReader(path))
+await using (var reader = new LogReader(path))
+{
+    await foreach (var rec in reader.ReadFromOffsetAsync(0))
     {
-        await foreach (var rec in reader.ReadAllAsync())
-        {
-            Console.WriteLine($"{rec.TimestampUtcMs} :: {Encoding.UTF8.GetString(rec.Payload.Span)}");
-        }
+        Console.WriteLine($"{rec.Offset} :: {Encoding.UTF8.GetString(rec.Payload.Span)}");
+    }
+
+    Console.WriteLine();
+    Console.WriteLine("Replay from offset 3:");
+
+    await foreach (var rec in reader.ReadFromOffsetAsync(3))
+    {
+        Console.WriteLine($"{rec.Offset} :: {Encoding.UTF8.GetString(rec.Payload.Span)}");
     }
 }

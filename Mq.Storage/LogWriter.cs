@@ -3,20 +3,16 @@ using Mq.Core;
 
 namespace Mq.Storage;
 
-//┌──────────┬──────────┬─────────────────┬─────────────────┬──────────────────┐
-//│  Length  │   CRC32  │  TimestampUtcMs │  Payload Length │     Payload      │
-//│  4 bytes │  4 bytes │     8 bytes     │     4 bytes     │   N bytes        │
-//└──────────┴──────────┴─────────────────┴─────────────────┴──────────────────┘
-//     │           │              └──────────────────┬──────────────────┘
-//     │           │                                 │
-//     │           └── CRC covers this portion ──────┘
-//     │
-//     └── Value = 4 (CRC) + 8 (ts) + 4 (payloadLen) + N (payload)
-// This would be the ideal structure for me to store the log records
 public sealed class LogWriter : IAsyncDisposable
 {
     private readonly FileStream _fs;
-    private readonly byte[] _header = new byte[4 + 4 + 8 + 4]; // len + crc + ts + payloadLen
+    private readonly OffsetIndex _index;
+
+    // len + crc + ts + offset + payloadLen
+    private readonly byte[] _header = new byte[4 + 4 + 8 + 8 + 4];
+
+    private long _nextOffset;
+    private const int IndexEvery = 256;
 
     public LogWriter(string path)
     {
@@ -25,41 +21,59 @@ public sealed class LogWriter : IAsyncDisposable
         _fs = new FileStream(
             path,
             FileMode.OpenOrCreate,
-            FileAccess.Write,
+            FileAccess.ReadWrite,
             FileShare.Read,
             bufferSize: 64 * 1024,
             options: FileOptions.Asynchronous | FileOptions.SequentialScan);
 
+        var offPath = Path.ChangeExtension(path, ".off");
+        _index = new OffsetIndex(offPath);
+
+        _nextOffset = ComputeNextOffsetByScan(_fs);
+
         _fs.Seek(0, SeekOrigin.End);
     }
 
-    public async ValueTask AppendAsync(Record record, CancellationToken ct = default)
+    public async ValueTask<long> AppendAsync(
+        ReadOnlyMemory<byte> payload,
+        long timestampUtcMs,
+        CancellationToken ct = default)
     {
-        var payload = record.Payload.Span;
+        long offset = _nextOffset++;
 
-        // record body = ts(8) + payloadLen(4) + payload
-        int bodyLen = 8 + 4 + payload.Length;
+        // Position BEFORE writing the record (points to length field)
+        long recordPos = _fs.Position;
 
-        // length field excludes itself but includes crc+body
+        // body = ts(8) + offset(8) + payloadLen(4) + payload
+        int bodyLen = 8 + 8 + 4 + payload.Length;
+        // lengthAfterLen = crc(4) + body
         int lengthAfterLen = 4 + bodyLen;
 
         BinaryPrimitives.WriteInt32LittleEndian(_header.AsSpan(0, 4), lengthAfterLen);
-        // crc placeholder for now
-        BinaryPrimitives.WriteInt64LittleEndian(_header.AsSpan(8, 8), record.TimestampUtcMs);
-        BinaryPrimitives.WriteInt32LittleEndian(_header.AsSpan(16, 4), payload.Length);
+        // crc placeholder at [4..8)
+        BinaryPrimitives.WriteInt64LittleEndian(_header.AsSpan(8, 8), timestampUtcMs);
+        BinaryPrimitives.WriteInt64LittleEndian(_header.AsSpan(16, 8), offset);
+        BinaryPrimitives.WriteInt32LittleEndian(_header.AsSpan(24, 4), payload.Length);
 
-        // Compute CRC over: ts + payloadLen + payload
-        // (not including len and not including crc field)
+        // CRC over ts + offset + payloadLen + payload
+        // (simple version; we’ll optimize allocations later)
         byte[] temp = new byte[bodyLen];
-        BinaryPrimitives.WriteInt64LittleEndian(temp.AsSpan(0, 8), record.TimestampUtcMs);
-        BinaryPrimitives.WriteInt32LittleEndian(temp.AsSpan(8, 4), payload.Length);
-        payload.CopyTo(temp.AsSpan(12));
+        BinaryPrimitives.WriteInt64LittleEndian(temp.AsSpan(0, 8), timestampUtcMs);
+        BinaryPrimitives.WriteInt64LittleEndian(temp.AsSpan(8, 8), offset);
+        BinaryPrimitives.WriteInt32LittleEndian(temp.AsSpan(16, 4), payload.Length);
+        payload.Span.CopyTo(temp.AsSpan(20));
 
         uint crc = Crc32Util.Compute(temp);
         BinaryPrimitives.WriteUInt32LittleEndian(_header.AsSpan(4, 4), crc);
 
         await _fs.WriteAsync(_header, ct);
-        await _fs.WriteAsync(record.Payload, ct);
+        await _fs.WriteAsync(payload, ct);
+
+        // Sparse index entry every N offsets
+        if (offset % IndexEvery == 0)
+            await _index.AppendAsync(offset, recordPos, ct);
+
+        return offset;
     }
 
     public ValueTask FlushAsync(CancellationToken ct = default)
@@ -68,6 +82,50 @@ public sealed class LogWriter : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await _fs.FlushAsync();
+        await _index.DisposeAsync();
         await _fs.DisposeAsync();
+    }
+
+    private static long ComputeNextOffsetByScan(FileStream fs)
+    {
+        fs.Seek(0, SeekOrigin.Begin);
+
+        Span<byte> header = stackalloc byte[4 + 4 + 8 + 8 + 4];
+        long lastOffset = -1;
+
+        while (true)
+        {
+            int read = ReadExact(fs, header);
+            if (read == 0) break;               // EOF
+            if (read < header.Length) break;    // truncated tail -> stop
+
+            int lengthAfterLen = BinaryPrimitives.ReadInt32LittleEndian(header.Slice(0, 4));
+            long offset = BinaryPrimitives.ReadInt64LittleEndian(header.Slice(16, 8));
+            int payloadLen = BinaryPrimitives.ReadInt32LittleEndian(header.Slice(24, 4));
+
+            // basic validation to avoid looping on corruption
+            if (payloadLen < 0 || payloadLen > 64 * 1024 * 1024) break;
+            int expectedLenAfterLen = 4 + (8 + 8 + 4 + payloadLen);
+            if (lengthAfterLen != expectedLenAfterLen) break;
+
+            // skip payload
+            fs.Seek(payloadLen, SeekOrigin.Current);
+            lastOffset = offset;
+        }
+
+        fs.Seek(0, SeekOrigin.End);
+        return lastOffset + 1;
+    }
+
+    private static int ReadExact(FileStream fs, Span<byte> buf)
+    {
+        int total = 0;
+        while (total < buf.Length)
+        {
+            int n = fs.Read(buf.Slice(total));
+            if (n == 0) break;
+            total += n;
+        }
+        return total;
     }
 }
